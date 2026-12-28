@@ -244,37 +244,67 @@ class SerialLink extends Link {
 }
 // BlueDriver over Bluetooth. Unofficial: message format as documented by the open-source @capgo/capacitor-bluedriver project.
 const BD = { svc: '331a36f5-2459-45ea-9d95-6142f0c4b307', cmd: 'a9da6040-0823-4995-94ec-9ce41ca28833', data: 'a73e9a10-628f-4494-a099-12efaf72258f', pair: '12e868e7-c926-4906-96c8-a7ee81d4b1b3' };
+const limit = (p, ms, what) => { let t; return Promise.race([p, new Promise((_, no) => t = setTimeout(() => no(new Error('no answer after ' + ms / 1000 + ' s (' + what + ')')), ms))]).finally(() => clearTimeout(t)); };
 class BlueDriverLink extends Link {
-  headers = false; name = 'BlueDriver'; tx = Promise.resolve();
+  headers = false; name = 'BlueDriver'; tx = Promise.resolve(); rx = 0; quiet = true; diag = []; static last = [];
   static code(u8) { return u8.map(b => b === 0x0D || b === 0x3E ? b : b ^ 0x26); }
-  static async open() {
-    const dev = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'BlueDriv' }, { namePrefix: 'LSB2-' }, { services: [BD.svc] }], optionalServices: [BD.svc] });
-    const l = new BlueDriverLink(); l.dev = dev;
-    dev.addEventListener('gattserverdisconnected', () => l.lost('The BlueDriver disconnected.'));
+  note(t) { this.diag.push(((performance.now() - this.t0) / 1000).toFixed(1) + ' s  ' + t); }
+  async step(what, fn, ms = 10000) {
+    this.at = what;
+    try { const r = await limit(Promise.resolve().then(fn), ms, what); this.note('OK    ' + what); return r; }
+    catch (e) { this.note('FAIL  ' + what + ': ' + (e?.name ?? '') + ' ' + (e?.message ?? e)); throw e; }
+  }
+  static async open(onstep = () => {}) {
+    const dev = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'BlueDriv' }, { namePrefix: 'LSB2-' }, { services: [BD.svc] }], optionalServices: [BD.svc, '0000180a-0000-1000-8000-00805f9b34fb'] });
+    const l = new BlueDriverLink(); l.dev = dev; l.t0 = performance.now(); BlueDriverLink.last = l.diag; l.note('Found ' + (dev.name ?? 'a device with no name'));
+    dev.addEventListener('gattserverdisconnected', () => { l.note('The BlueDriver dropped the connection'); l.lost('The BlueDriver disconnected.'); });
+    const go = (w, f, ms) => { onstep('BlueDriver: ' + w + '…'); return l.step(w, f, ms); };
     try {
-      const svc = await (await dev.gatt.connect()).getPrimaryService(BD.svc);
-      l.c = await svc.getCharacteristic(BD.cmd); l.d = await svc.getCharacteristic(BD.data);
-      await l.c.startNotifications();
+      let gatt; try { gatt = await go('open connection', () => dev.gatt.connect(), 15000); } catch (e) { await sleep(1000); gatt = await go('open connection, second try', () => dev.gatt.connect(), 15000); }
+      const svc = await go('find BlueDriver service', () => gatt.getPrimaryService(BD.svc));
+      l.c = await go('find command channel', () => svc.getCharacteristic(BD.cmd)); l.d = await go('find data channel', () => svc.getCharacteristic(BD.data));
+      const props = c => { try { return ['read', 'write', 'writeWithoutResponse', 'notify', 'indicate'].filter(k => c.properties?.[k]).join(', ') || 'none listed'; } catch (e) { return 'unknown'; } };
+      l.note('Command channel allows: ' + props(l.c)); l.note('Data channel allows: ' + props(l.d));
+      l.note('Browser offers: ' + ['writeValueWithoutResponse', 'writeValueWithResponse', 'writeValue'].filter(k => typeof l.d[k] === 'function').join(', '));
       l.d.addEventListener('characteristicvaluechanged', e => {
-        const v = e.target.value, u = new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
+        const v = e.target?.value ?? l.d.value; if (!v) { l.note('Data arrived but was empty'); return; }
+        const u = v.buffer ? new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)) : new Uint8Array(v);
         if (!u.length) return;
-        l.put(l.d, new Uint8Array([1, u.length, 0])).catch(() => {});
+        l.rx++; if (l.starting && l.rx < 40) l.note('Got ' + u.length + ' bytes: ' + String.fromCharCode(...BlueDriverLink.code(u)).replace(/[^\x20-\x7e]/g, '.'));
+        l.put(l.d, new Uint8Array([1, u.length, 0])).catch(x => { if (l.starting) l.note('Reply receipt failed: ' + x?.message); });
         l.feed(String.fromCharCode(...BlueDriverLink.code(u)));
       });
-      await l.d.startNotifications();
-      try { await (await svc.getCharacteristic(BD.pair)).readValue(); } catch (e) { }
+      l.starting = true;
+      await go('listen on command channel', () => l.c.startNotifications()).catch(() => {});
+      await go('listen on data channel', () => l.d.startNotifications());
+      await go('listen on status channel', async () => (await svc.getCharacteristic('75a9f022-af03-4e41-b4bc-9de90a47d50b')).startNotifications(), 5000).catch(() => {});
+      await go('pair (accept if your phone asks)', async () => (await svc.getCharacteristic(BD.pair)).readValue(), 20000).catch(() => {});
       const credit = () => l.put(l.d, new Uint8Array([0, 0xFF, 0x7F]));
-      await credit(); await sleep(120);
-      const steps = ['LMI', 'LMD', 'LML0', 'LMI', 'LMD', 'LMDP', 'LMI', 'LMX1'];
-      for (let i = 0; i < steps.length; i++) {
-        let r; try { r = await l.send(steps[i], 8000); } catch (e) { if (i) throw e; await credit(); await sleep(500); r = await l.send(steps[i], 6000); }
-        if (steps[i] === 'LMDP') l.proto = r.replace(/LMDP|OK|>/g, '').trim()[0];
-        if (steps[i] === 'LMI') l.id = r.replace(/LMI|OK\b|>/g, '').trim();
+      const say = (cmd, ms) => go('send ' + cmd, () => l.send(cmd, ms), ms + 3000);
+      let awake = false;
+      // First with writes that don't wait for an answer, as the iPhone plugin does; then the other way round.
+      for (const quiet of [true, true, false]) {
+        l.quiet = quiet; l.note('Trying writes ' + (quiet ? 'without' : 'with') + ' response');
+        try { await go('open data window', credit); await sleep(quiet ? 200 : 500); await say('LMI', 4500); awake = true; break; } catch (e) { if (!l.alive || dev.gatt.connected === false) throw e; }
       }
-      return l;
-    } catch (e) { await l.close(); throw new LinkError('The BlueDriver was found but would not talk to this app. Close the BlueDriver app on your phone, unplug the BlueDriver for 10 seconds and try once more. If it still fails, use a USB adapter.'); }
+      if (!awake) throw new Error('no reply to the first command');
+      for (const c of ['LMD', 'LML0', 'LMI', 'LMD', 'LMDP', 'LMI', 'LMX1', 'LMX0', 'LMX1']) {
+        await sleep(50); const r = await say(c, c === 'LMDP' ? 9000 : 5000);
+        if (c === 'LMDP') l.proto = r.replace(/LMDP|OK|>/g, '').trim()[0]; if (c === 'LMI') l.id = r.replace(/LMI|OK\b|>/g, '').trim();
+      }
+      l.starting = false; return l;
+    } catch (e) { const at = l.at; await l.close(); throw new LinkError('The BlueDriver was found, but the connection stopped at this step: ' + at + '.'); }
   }
-  put(ch, bytes) { const p = this.tx.then(() => ch.writeValueWithResponse ? ch.writeValueWithResponse(bytes) : ch.writeValue(bytes)); this.tx = p.catch(() => {}); return p; }
+  // Data-channel writes never wait for a response. Command writes do so only if that is all the channel allows.
+  put(ch, bytes) {
+    const p = this.tx.then(async () => {
+      const wo = ['writeValueWithoutResponse', 'writeValue', 'writeValueWithResponse'], wr = ['writeValueWithResponse', 'writeValue', 'writeValueWithoutResponse'];
+      const quiet = this.quiet && !(ch === this.c && ch.properties?.write && !ch.properties?.writeWithoutResponse);
+      let err; for (const k of quiet ? wo : wr) if (typeof ch[k] === 'function') { try { return await limit(ch[k](bytes), 3000, 'write'); } catch (e) { err = e; if (!this.alive) break; } }
+      if (this.starting) this.note('Write failed: ' + (err?.name ?? '') + ' ' + (err?.message ?? '')); throw err ?? new Error('this browser cannot write');
+    });
+    this.tx = p.catch(() => {}); return p;
+  }
   write(cmd) { return this.put(this.c, BlueDriverLink.code(new TextEncoder().encode(cmd + '\r'))); }
   async close() { this.onclose = () => {}; this.alive = false; try { this.dev.gatt.disconnect(); } catch (e) { } }
 }
@@ -488,6 +518,7 @@ function findings(s) {
   if (!f.some(x => x.level === 'bad' || x.level === 'warn')) f.unshift({ level: 'good', title: 'Nothing stood out in what this app can read', text: 'It reads the engine and transmission computers only, not ABS, airbags or body electronics.' });
   const o = { bad: 0, warn: 1, info: 2, good: 3 }; return f.sort((x, y) => o[x.level] - o[y.level]);
 }
+const VERSION = 'Version 4 (Dec 28, 2026)';
 /* ===== 5. Screens ===== */
 const $ = s => document.querySelector(s);
 const el = (tag, props = {}, ...kids) => { const n = document.createElement(tag); for (const [k, v] of Object.entries(props)) { if (v == null || v === false) continue; if (k.startsWith('on')) n[k] = v; else if (k === 'class') n.className = v; else if (k in n && k !== 'list') n[k] = v; else n.setAttribute(k, v); } n.append(...kids.flat(9).filter(x => x != null && x !== false)); return n; };
@@ -525,12 +556,12 @@ async function connect(kind) {
     let link;
     if (kind === 'sim') link = new SimLink();
     else if (kind === 'usb') { const port = await navigator.serial.requestPort(); link = await SerialLink.open(port); }
-    else link = await BlueDriverLink.open();
+    else { BlueDriverLink.last = []; link = await BlueDriverLink.open(progress); }
     link.ontraffic = (c, r) => { A.traffic.push([c, r.replace(/[\r\n]+/g, ' ⏎ ').replace(/>/g, '').trim()]); if (A.traffic.length > 300) A.traffic.shift(); };
     link.onclose = msg => { A.finding = A.live = A.watching = false; A.car = A.link = null; A.err = msg + (A.saved ? '' : ' Your live-data log is still here: save it from the Live data tab.'); draw(); };
     try { const car = new Car(link); progress('Waiting for the car to answer…'); await car.start(); if (!link.alive) throw new LinkError('The adapter was disconnected.');
       Object.assign(A, { car, link, scan: null, mode6: null, watch: null, tab: 'Checkup' }); loadFinder(car.ecus.includes('7E8') || !link.headers ? (link.headers ? '7E8' : '') : car.ecus[0]); A.picks = A.picks.filter(p => car.supported.includes(p)); A.volts = await car.volts().catch(() => null); }
-    catch (e) { await link.close(); throw e; }
+    catch (e) { link.note?.('FAIL  reading the car: ' + e.message + ' | last: ' + A.traffic.slice(-3).map(t => t.join(' -> ')).join(' ; ')); await link.close(); throw e; }
   });
 }
 async function disconnect() { await stopLoops(); const l = A.link; A.car = A.link = null; if (l) await l.close(); draw(); }
@@ -791,12 +822,14 @@ function home() {
   const why = FRAMED ? 'This copy runs inside Claude, which blocks adapters. Use the simulated car here, or open the app outside Claude to connect to the car.'
     : IOS && !bt ? 'Safari cannot reach adapters. Install the free Bluefy browser from the App Store and open this same web address in it.'
     : !usb && !bt ? 'This browser cannot reach adapters. On a computer, use Microsoft Edge or Google Chrome.' : '';
-  return [el('h2', {}, 'Connect to your Impala'), el('p', { class: 'dim' }, 'Plug the adapter in under the dash and turn the key to ON. No adapter yet? Try the simulated car.'),
+  const log = BlueDriverLink.last, details = () => 'Impala Scan ' + VERSION + '\n' + navigator.userAgent + '\n' + log.join('\n');
+  return [log.length > 0 && !A.busy && el('section', { class: 'panel' }, el('h3', {}, 'BlueDriver connection details'), el('p', { class: 'dim' }, 'Send these to Claude if it did not connect.'), el('div', { class: 'row' }, btn('Copy details', async e => { const b = e.target; try { await navigator.clipboard.writeText(details()); b.textContent = 'Copied'; } catch (x) { save('bluedriver-details.txt', details()); } }, 'go')), el('pre', {}, log.join('\n'))),
+    el('h2', {}, 'Connect to your Impala'), el('p', { class: 'dim' }, 'Plug the adapter in under the dash and turn the key to ON. No adapter yet? Try the simulated car.'),
     why && el('p', { class: 'warn' }, why),
     el('div', { class: 'cols' },
       !IOS && el('section', { class: 'panel' }, el('h3', {}, 'USB or paired Bluetooth adapter'), el('p', {}, 'For OBDLink EX, SX or MX+, and most ELM327 adapters. Pick its port (often "USB Serial Port") from the list.'), btn('Connect adapter', () => connect('usb'), 'go', !usb || !!A.busy)),
       el('section', { class: 'panel' }, el('h3', {}, 'BlueDriver (experimental)'), el('p', {}, IOS ? 'Not an official connection, so it may not work. Turn on Bluetooth and swipe the BlueDriver app fully closed first. Keep this screen open while it runs.' : 'Not an official connection, so it may not work. Turn on Bluetooth on the laptop and close the BlueDriver app on your phone first.'), btn('Try BlueDriver', () => connect('bd'), IOS && bt ? 'go' : '', !bt || !!A.busy)),
-      el('section', { class: 'panel' }, el('h3', {}, 'Simulated car'), el('p', {}, 'Made-up readings for a car with a cylinder 1 misfire. Good for learning the app.'), btn('Use simulated car', () => connect('sim'), !usb && !bt ? 'go' : '')))];
+      el('section', { class: 'panel' }, el('h3', {}, 'Simulated car'), el('p', {}, 'Made-up readings for a car with a cylinder 1 misfire. Good for learning the app.'), btn('Use simulated car', () => connect('sim'), !usb && !bt ? 'go' : ''))), el('p', { class: 'dim' }, VERSION)];
 }
 function draw() {
   const root = $('#app'), keep = document.activeElement?.id, y = scrollY;
