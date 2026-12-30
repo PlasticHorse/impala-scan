@@ -142,7 +142,7 @@ const LINK_FAIL = [
 // Turns adapter text into complete messages. Broken multi-part messages are reported, never guessed at.
 function parseReply(raw, cmd, idLen) {
   const text = raw.toUpperCase().replace(/>/g, '').replace(/SEARCHING\.*/g, '').replace(/\0/g, '');
-  const lines = text.split(/[\r\n]+/).map(l => l.trim()).filter(Boolean).filter(l => l.replace(/\s/g, '') !== cmd);
+  const lines = text.split(/[\r\n]+/).map(l => l.trim()).filter(Boolean).filter((l, i) => i || l.replace(/\s/g, '') !== cmd);
   const joined = lines.join('\n');
   for (const [re, msg] of LINK_FAIL) if (re.test(joined)) throw new LinkError(msg);
   const out = [], open = {}; let broken = false;
@@ -163,7 +163,7 @@ function parseReply(raw, cmd, idLen) {
     if (Object.keys(open).length) broken = true;
   } else {
     let cur = null;
-    const finish = () => { if (cur) { if (cur.bytes.length >= cur.n) out.push({ ecu: '', bytes: cur.bytes.slice(0, cur.n) }); else broken = true; cur = null; } };
+    const finish = () => { if (cur) { if (cur.bytes.length >= cur.n - 3) out.push({ ecu: '', bytes: cur.bytes, n: cur.n }); else broken = true; cur = null; } };
     for (const l of lines) {
       const s = l.replace(/\s/g, ''), m = /^([0-9A-F]):([0-9A-F]*)$/.exec(s);
       if (/^NODATA|^OK$/.test(s)) continue;
@@ -175,6 +175,45 @@ function parseReply(raw, cmd, idLen) {
     finish();
   }
   return { msgs: out, broken };
+}
+// The BlueDriver leaves off the start of each reply (which command it answers). This puts it back,
+// but only when the length and contents fit exactly. Anything else returns null and is reported as unreadable.
+function restore(cmd, m) {
+  const q = toBytes(cmd), svc = q[0], S = svc + 0x40, b = m.bytes, out = [];
+  if (!b.length) return null;
+  if (b[0] === 0x7F && b.length >= 3 && b[1] === svc) return b.slice(0, 3);
+  // Possible true lengths: as sent, or without the filler bytes that pad out the last piece.
+  const cuts = [b]; if (b.length > 7) for (let k = 1; k <= 6; k++) { const tail = b.slice(-k); if (tail.every(x => x === tail[0]) && [0, 0x55, 0xAA, 0xCC, 0xFF].includes(tail[0])) cuts.push(b.slice(0, -k)); else break; }
+  const fit = test => { for (const c of cuts) { const x = test(c); if (x) return x; } return null; };
+  const fixed = (head, n) => { for (let k = 0; k <= head.length; k++) { const need = head.length - k + n; if (b.length === need && head.slice(k).every((x, i) => b[i] === x)) return [...head.slice(0, k), ...b]; } return null; };
+  if (svc === 1) {
+    const size = p => p % 0x20 === 0 || p === 1 ? 4 : PIDS[p]?.[2];
+    if (q.length === 2) return size(q[1]) ? fixed([S, q[1]], size(q[1])) : null;
+    const walk = c => { let i = 1; const seen = new Set(); if (c[0] !== S) return null; while (i < c.length) { const n = size(c[i]); if (!n || !q.slice(1).includes(c[i]) || seen.has(c[i])) return null; seen.add(c[i]); i += 1 + n; } return i === c.length && seen.size ? c : null; };
+    return fit(c => walk(c) ?? walk([S, ...c]) ?? walk([S, q[1], ...c]));
+  }
+  if (svc === 2) { const n = q[1] === 0 ? 4 : q[1] === 2 ? 2 : PIDS[q[1]]?.[2]; return n ? fixed([S, q[1], 0], n) : null; }
+  if (svc === 3 || svc === 7 || svc === 10) return fit(c => c[0] === S && c.length === 2 + 2 * c[1] ? c : c.length === 1 + 2 * c[0] ? [S, ...c] : null);
+  if (svc === 4) return b[0] === S ? b : null;
+  if (svc === 6) {
+    const id = q[1]; if (id % 0x20 === 0) return fixed([S, id], 4);
+    const good = c => { if (c[0] !== S || c.length < 10 || (c.length - 1) % 9) return null; for (let i = 1; i < c.length; i += 9) if (c[i] !== id) return null; return c; };
+    return fit(c => good(c) ?? good([S, ...c]) ?? good([S, id, ...c]));
+  }
+  if (svc === 9) {
+    if (q[1] !== 2) return b[0] === S && b[1] === q[1] ? b : [S, q[1], ...b];
+    const v = /[A-Z0-9]{17}/.exec(String.fromCharCode(...b)); return v && b.length <= 23 ? [S, 2, 1, ...b.slice(v.index, v.index + 17)] : null;
+  }
+  if (svc === 0x22) { const [h, l] = q.slice(1), n = m.n; let d = b[0] === S && b[1] === h && b[2] === l ? b.slice(3) : b[0] === h && b[1] === l && b.length > 2 ? b.slice(2) : b; if (n && d.length > n) d = d.slice(0, n); return d.length ? [S, h, l, ...d] : null; }
+  return b[0] === S ? b : null;
+}
+function restoreAll(cmd, r) {
+  if (!r.msgs.length) return r;
+  const each = r.msgs.map(m => restore(cmd, m)), wrap = l => l.map(bytes => ({ ecu: '', bytes }));
+  if (each.every(Boolean)) return { msgs: wrap(each), broken: r.broken };
+  // Perhaps one long reply was split over several lines without labels.
+  if (r.msgs.length > 1) { const whole = restore(cmd, { bytes: r.msgs.flatMap(m => m.bytes) }); if (whole && !/^(01|22)/.test(cmd)) return { msgs: wrap([whole]), broken: r.broken }; }
+  return { msgs: wrap(each.filter(Boolean)), broken: true };
 }
 const dtcText = (a, b) => 'PCBU'[a >> 6] + ((a >> 4) & 3) + (a & 15).toString(16).toUpperCase() + hx(b);
 const bitmap = (base, b) => { const r = []; for (let i = 0; i < 32; i++) if (b[i >> 3] & (0x80 >> (i & 7))) r.push(base + i + 1); return r; };
@@ -312,7 +351,7 @@ class BlueDriverLink extends Link {
 class SimLink extends Link {
   name = 'Simulated car'; id = 'Simulated adapter'; sim = true; t0 = performance.now(); sh = '7DF';
   st = { stored: [0x0301], pending: [0x0201], perm: [0x0420], cleared: false, mis: 14 };
-  constructor(headers = true) { super(); this.headers = headers; this.proto = '6'; }
+  constructor(headers = true, trim = '') { super(); this.headers = headers; this.trim = trim; this.proto = '6'; }
   async write(cmd) { setTimeout(() => this.feed(this.answer(cmd) + '\r\r>'), /^22/.test(cmd) ? 2 : 18); }
   async close() { this.alive = false; }
   car() {
@@ -356,7 +395,15 @@ class SimLink extends Link {
     if (m === 9 && q[1] === 2) add([0x49, 2, 1, ...new TextEncoder().encode('1SIMULATED0000001')]);
     if (m === 9 && q[1] === 0) add([0x49, 0, 0x54, 0, 0, 0]);
     if (!out.length) return 'NO DATA';
-    return out.map(([e, b]) => this.wire(e, b)).join('\r').split('\r').slice(0, lim).join('\r');
+    return out.map(([e, b]) => this.trim ? this.trimmed(b, m, q.length) : this.wire(e, b)).join('\r').split('\r').slice(0, lim).join('\r');
+  }
+  trimmed(b, m, n) {
+    const t = b.slice(b[0] === 0x7F ? 0 : { 1: n > 2 ? 1 : 2, 2: 3, 3: 1, 7: 1, 10: 1, 4: 0, 6: 2, 9: 2, 0x22: 3 }[m]), H = a => a.map(hx).join(' ') + ' ';
+    if (b.length < 8 || this.trim === 'line') return H(t);
+    const pad = [...t]; while ((pad.length + b.length - t.length - 6) % 7) pad.push(0);
+    if (this.trim === 'split') { const L = []; for (let i = 0; i < t.length; i += 7) L.push(H(t.slice(i, i + 7))); return L.join('\r'); }
+    const L = [(this.trim === 'full' ? b.length : t.length).toString(16).toUpperCase().padStart(3, '0')], f = 6 - (b.length - t.length); L.push('0: ' + H(pad.slice(0, f)));
+    for (let i = f, k = 1; i < pad.length; i += 7, k++) L.push((k & 15).toString(16).toUpperCase() + ': ' + H(pad.slice(i, i + 7))); return L.join('\r');
   }
   wire(e, b) {
     const H = a => a.map(hx).join('');
@@ -373,7 +420,7 @@ class SimLink extends Link {
 
 /* ===== 4. Talking to the car ===== */
 class Car {
-  constructor(link) { this.link = link; this.idLen = link.headers ? 3 : 0; this.multi = true; this.count = link.headers; this.supported = []; this.ecus = []; this.didCount = link.headers; }
+  constructor(link) { this.link = link; this.idLen = link.headers ? 3 : 0; this.multi = true; this.count = link.headers; this.supported = []; this.ecus = []; this.didCount = link.headers; this.odd = []; this.replies = 1; }
   async start() {
     const l = this.link;
     if (l.headers) {
@@ -387,19 +434,33 @@ class Car {
       if (!ok) throw err ?? new LinkError('The adapter works, but the car is not answering. Turn the key to ON and connect again.');
     } else this.proto = l.proto;
     for (let base = 0; base <= 0x60; base += 0x20) {
-      const r = await this.engine('01' + hx(base)); if (!r) break;
+      const r = await this.engineBits('01' + hx(base)); if (!r) break;
       const s = bitmap(base, r.slice(2, 6)); this.supported.push(...s); if (!s.includes(base + 0x20)) break;
     }
     this.ecus = [...new Set((await this.ask('0100')).msgs.map(m => m.ecu))];
-    if (!this.supported.length) throw new LinkError('The car is not answering. Turn the key to ON and connect again.');
+    if (!this.supported.length) throw new LinkError(this.odd.length ? 'The car answered, but in a form this app cannot read yet. Copy the details below and send them to Claude.' : 'The car is not answering. Turn the key to ON and connect again.');
   }
   // status: ok | nodata | unsupported ; broken = some of the reply was lost
   async ask(cmd, timeout) {
-    const { msgs, broken } = parseReply(await this.link.send(cmd, timeout), cmd, this.idLen), svc = parseInt(cmd.slice(0, 2), 16);
+    const raw = await this.link.send(cmd, timeout), svc = parseInt(cmd.slice(0, 2), 16); let p;
+    if (this.idLen) p = parseReply(raw, cmd, this.idLen);
+    else {
+      if (/^[\s>]*\?[\s>]*$/.test(raw)) return { msgs: [], neg: [], broken: false, status: 'unsupported' };
+      p = restoreAll(cmd, parseReply(raw, cmd, 0));
+      if (p.broken && !this.odd.some(o => o[0] === cmd)) this.odd.push([cmd, raw]);
+    }
+    const { msgs, broken } = p;
     const good = msgs.filter(m => m.bytes[0] === svc + 0x40), neg = msgs.filter(m => m.bytes[0] === 0x7F && m.bytes[1] === svc && m.bytes[2] !== 0x78);
     return { msgs: good, neg, broken, status: good.length ? 'ok' : neg.length ? 'unsupported' : broken ? 'broken' : 'nodata' };
   }
   isEngine(m) { return this.idLen === 0 || (this.idLen === 3 ? m.ecu === '7E8' : m.ecu.endsWith('10')); }
+  async engineBits(cmd) {
+    if (this.idLen) return this.engine(cmd);
+    const want = parseInt(cmd.slice(2, 4), 16), bits = b => b.slice(cmd === '0101' ? 4 : 2, cmd === '0101' ? 5 : 6).reduce((a, x) => a + x.toString(2).replace(/0/g, '').length, 0);
+    let r; for (let i = 0; i < 2; i++) { r = await this.ask(cmd); if (!r.broken) break; }
+    const l = r.msgs.filter(m => m.bytes[1] === want).map(m => m.bytes).sort((a, b) => bits(b) - bits(a));
+    if (cmd === '0100') this.replies = Math.max(1, l.length); return l[0] ?? null;
+  }
   async engine(cmd) {
     const want = parseInt(cmd.slice(2, 4), 16), ok = m => m.bytes[1] === want && this.isEngine(m);
     for (let i = 0; i < 2; i++) { const r = await this.ask(cmd); const m = r.msgs.find(ok); if (m) return m.bytes; if (!r.broken) return null; }
@@ -414,10 +475,10 @@ class Car {
       const n = m.bytes[1], d = m.bytes.slice(2); if (d.length < n * 2) bad = true;
       for (let i = 0; i + 1 < d.length && i < n * 2; i += 2) if (d[i] || d[i + 1]) list.push({ code: dtcText(d[i], d[i + 1]), ecu: m.ecu });
     }
-    return { list, ok: r.status === 'ok' && !bad && r.msgs.some(m => this.isEngine(m)), status: bad ? 'broken' : r.status };
+    return { list, ok: r.status === 'ok' && !bad && r.msgs.some(m => this.isEngine(m)), status: bad ? 'broken' : r.status, partial: !this.idLen && mode !== '0A' && r.msgs.length > 0 && r.msgs.length < this.replies };
   }
   async readiness() {
-    const b = await this.engine('0101'); if (!b || b.length < 6) return null;
+    const b = await this.engineBits('0101'); if (!b || b.length < 6) return null;
     const [A, B, C, D] = b.slice(2);
     return { mil: !!(A & 128), count: A & 127, mon: MONITORS.map(([name, g, bit]) => ({ name, has: !!((g ? C : B) >> bit & 1), done: !((g ? D : B >> 4) >> bit & 1) })).filter(m => m.has) };
   }
@@ -449,12 +510,19 @@ class Car {
   async engineOnly(on) { await this.talkTo(on ? '7E8' : ''); }
   async talkTo(ecu) { if (this.idLen === 3) await this.link.send('ATSH' + ({ '7E8': '7E0', '7E9': '7E1' }[ecu] ?? '7DF')); }
   // Ask for one GM code (service 22, read only). yes = has a value, held = exists but refused now, no = car says it does not exist.
+  async learnRefusal() {
+    if (this.idLen || this.refusal !== undefined) return;
+    const l = []; for (const id of [0xFEF1, 0xFEF2, 0xFEF3]) { try { l.push((await this.link.send('22' + h4(id), 4000)).replace(/[\s>]/g, '')); } catch (e) { l.push(null); } }
+    this.refusal = l[0] && l.every(x => x === l[0]) && /^[0-9A-F]+$/.test(l[0]) ? l[0] : '';
+  }
   async did(id) {
+    await this.learnRefusal();
     const cmd = '22' + h4(id);
     for (let i = 0; i < 3; i++) {
       let r; const quick = this.didCount && i === 0;
       try { r = await this.ask(cmd + (quick ? '1' : ''), 3000); }
       catch (e) { if (!this.link.alive) throw e; if (quick && /understand/.test(e.message)) this.didCount = false; continue; }
+      if (this.refusal && r.msgs.length && r.msgs.every(x => x.bytes.slice(3).map(hx).join('') === this.refusal)) return { st: 'no' };
       const m = r.msgs.find(x => x.bytes[1] === id >> 8 && x.bytes[2] === (id & 255) && x.bytes.length > 3);
       if (m) return { st: 'yes', ecu: m.ecu, bytes: m.bytes.slice(3) };
       if (r.broken || r.msgs.length) continue;
@@ -518,7 +586,7 @@ function findings(s) {
   if (!f.some(x => x.level === 'bad' || x.level === 'warn')) f.unshift({ level: 'good', title: 'Nothing stood out in what this app can read', text: 'It reads the engine and transmission computers only, not ABS, airbags or body electronics.' });
   const o = { bad: 0, warn: 1, info: 2, good: 3 }; return f.sort((x, y) => o[x.level] - o[y.level]);
 }
-const VERSION = 'Version 4 (Dec 28, 2026)';
+const VERSION = 'Version 5 (Dec 28, 2026)';
 /* ===== 5. Screens ===== */
 const $ = s => document.querySelector(s);
 const el = (tag, props = {}, ...kids) => { const n = document.createElement(tag); for (const [k, v] of Object.entries(props)) { if (v == null || v === false) continue; if (k.startsWith('on')) n[k] = v; else if (k === 'class') n.className = v; else if (k in n && k !== 'list') n[k] = v; else n.setAttribute(k, v); } n.append(...kids.flat(9).filter(x => x != null && x !== false)); return n; };
@@ -557,11 +625,11 @@ async function connect(kind) {
     if (kind === 'sim') link = new SimLink();
     else if (kind === 'usb') { const port = await navigator.serial.requestPort(); link = await SerialLink.open(port); }
     else { BlueDriverLink.last = []; link = await BlueDriverLink.open(progress); }
-    link.ontraffic = (c, r) => { A.traffic.push([c, r.replace(/[\r\n]+/g, ' ⏎ ').replace(/>/g, '').trim()]); if (A.traffic.length > 300) A.traffic.shift(); };
+    A.traffic = []; link.ontraffic = (c, r) => { A.traffic.push([c, r.replace(/[\r\n]+/g, ' ⏎ ').replace(/>/g, '').trim()]); if (A.traffic.length > 600) A.traffic.shift(); };
     link.onclose = msg => { A.finding = A.live = A.watching = false; A.car = A.link = null; A.err = msg + (A.saved ? '' : ' Your live-data log is still here: save it from the Live data tab.'); draw(); };
     try { const car = new Car(link); progress('Waiting for the car to answer…'); await car.start(); if (!link.alive) throw new LinkError('The adapter was disconnected.');
       Object.assign(A, { car, link, scan: null, mode6: null, watch: null, tab: 'Checkup' }); loadFinder(car.ecus.includes('7E8') || !link.headers ? (link.headers ? '7E8' : '') : car.ecus[0]); A.picks = A.picks.filter(p => car.supported.includes(p)); A.volts = await car.volts().catch(() => null); }
-    catch (e) { link.note?.('FAIL  reading the car: ' + e.message + ' | last: ' + A.traffic.slice(-3).map(t => t.join(' -> ')).join(' ; ')); await link.close(); throw e; }
+    catch (e) { link.note?.('FAIL  reading the car: ' + e.message + ''); await link.close(); throw e; }
   });
 }
 async function disconnect() { await stopLoops(); const l = A.link; A.car = A.link = null; if (l) await l.close(); draw(); }
@@ -607,8 +675,10 @@ const doClear = () => run('Checking the engine is off…', async () => {
   const s = { time: new Date().toLocaleString(), sim: !!A.link.sim, vin: A.scan?.vin }; await readCodes(s); A.scan = s;
   save('impala-before-clear_' + stamp() + '.txt', report(), A.scan.sim);
   progress('Clearing codes…'); const r = await A.car.ask('04', 10000);
-  if (!r.msgs.some(m => A.car.isEngine(m))) throw new LinkError('The engine computer did not confirm the clear. Read the codes again to see where things stand.');
+  if (!r.msgs.some(m => A.car.isEngine(m))) { if (A.link.headers || r.neg.length) throw new LinkError('The engine computer did not confirm the clear. Read the codes again to see where things stand.'); }
+  const sure = r.msgs.length > 0;
   await sleep(1500); const n = { time: new Date().toLocaleString(), sim: s.sim, vin: s.vin }; await readCodes(n); A.scan = n; A.mode6 = null;
+  if (!sure && (!n.stored.ok || n.stored.list.length)) throw new LinkError('The BlueDriver did not confirm the clear, and codes are still showing or could not be read. Turn the key off for 30 seconds, back to ON, then read the codes again.');
 });
 /* live data */
 async function startLive(sure) {
@@ -748,11 +818,16 @@ function paintFinder() {
 /* views */
 const btn = (t, f, c, dis) => el('button', { class: c, onclick: f, disabled: dis ?? !!A.busy }, t);
 const codeTable = (r, none, unsup) => r.list.length ? [el('table', {}, el('tbody', {}, r.list.map(d => el('tr', {}, el('td', { class: 'code' }, d.code), el('td', {}, DTC[d.code] ?? 'Not in this app\'s list. Look it up as "2009 Impala 3.5L ' + d.code + '".', el('div', { class: 'dim' }, ecuName(d.ecu))))))), !r.ok && el('p', { class: 'warn' }, 'Part of the reply was lost, so this list may be incomplete. Read again.')] : el('p', { class: r.ok ? '' : 'warn' }, r.ok ? none : unsup && r.status !== 'broken' ? unsup : 'Could not be read. This does not mean there are no codes. Try again.');
+const partNote = r => r.partial && el('p', { class: 'warn' }, 'Only one of the two computers answered this time. Read again to be sure.');
+// Connection log for sharing. VIN replies are blanked out.
+const shareLog = () => 'Impala Scan ' + VERSION + '\n' + navigator.userAgent + '\n' + BlueDriverLink.last.join('\n') + '\n--- commands ---\n' + A.traffic.map(([c, r]) => c + ' -> ' + (/^09/.test(c) ? r.replace(/[0-9A-F]{2}(?=\s|$)/g, 'xx') : r)).join('\n');
+const copyBtn = (label, text) => btn(label, async e => { const b = e.target; try { await navigator.clipboard.writeText(text()); b.textContent = 'Copied'; } catch (x) { save('impala-connection-log.txt', text(), !!A.link?.sim); } });
 const V = {
   Checkup() {
     const s = A.scan?.find && A.scan;
     return [el('h2', {}, 'Full checkup'), el('p', { class: 'dim' }, 'Reads codes, freeze frame, misfire counts and key sensors, then points out what looks off. For the most useful result, have the engine warm and idling.'),
-      el('div', { class: 'row' }, btn(s ? 'Run again' : 'Run checkup', checkup, 'go'), s && btn('Save report', () => save('impala-report_' + stamp() + '.txt', report(), A.scan.sim)), s && btn('Copy report', async e => { const b = e.target; try { await navigator.clipboard.writeText(report()); b.textContent = 'Copied'; } catch (x) { b.textContent = 'Could not copy. Use Save report.'; } })),
+      el('div', { class: 'row' }, btn(s ? 'Run again' : 'Run checkup', checkup, 'go'), s && btn('Save report', () => save('impala-report_' + stamp() + '.txt', report(), A.scan.sim)), s && btn('Copy report', async e => { const b = e.target; try { await navigator.clipboard.writeText(report()); b.textContent = 'Copied'; } catch (x) { b.textContent = 'Could not copy. Use Save report.'; } }), s && !A.link.headers && copyBtn('Copy connection log', shareLog)),
+      s && A.car.odd.length > 0 && el('p', { class: 'warn' }, `The BlueDriver sent ${A.car.odd.length} kind(s) of reply this app could not read, so some results are missing. Tap Copy connection log and send it to Claude.`),
       s && [el('section', { class: 'panel' }, el('h3', {}, 'What stands out'), s.find.map(f => el('div', { class: 'find' }, el('span', { class: 'tag ' + f.level }, LV[f.level]), el('div', {}, el('b', {}, f.title), el('p', { class: 'dim' }, f.text))))),
         el('div', { class: 'cols' }, el('section', { class: 'panel' }, el('h3', {}, 'Readings at ' + s.time), el('table', {}, el('tbody', {}, Object.entries(s.now).map(([p, v]) => el('tr', {}, el('td', {}, PIDS[p][0]), el('td', { class: 'n' }, fmt(p, v) + ' ' + PIDS[p][1]))), el('tr', {}, el('td', {}, 'Battery / charging'), el('td', { class: 'n' }, (s.volts?.toFixed(1) ?? '–') + ' V'))))),
           s.ready && el('section', { class: 'panel' }, el('h3', {}, 'Self-test readiness'), el('table', {}, el('tbody', {}, s.ready.mon.map(m => el('tr', {}, el('td', {}, m.name), el('td', { class: m.done ? 'good' : 'warn' }, m.done ? 'Finished' : 'Not finished'))))), el('p', { class: 'dim' }, s.vin ? 'VIN ending ' + s.vin.slice(-6) : 'VIN not read')))]];
@@ -762,7 +837,7 @@ const V = {
     return [el('h2', {}, 'Trouble codes'), el('p', { class: 'dim' }, 'Engine and transmission only. This version does not read ABS, airbag or body codes, so keep using the BlueDriver for those.'),
       el('div', { class: 'row' }, btn('Read codes', () => run('Reading codes…', async () => { const n = { time: new Date().toLocaleString(), sim: !!A.link.sim, vin: A.scan?.vin }; await readCodes(n); A.scan = n; }), 'go'), s && btn('Clear codes…', clearCodes, 'danger')),
       s && el('p', { class: 'dim' }, 'Read at ' + s.time), s && el('div', { class: 'cols' },
-        el('section', { class: 'panel' }, el('h3', {}, 'Stored'), codeTable(s.stored, 'No stored codes.')), el('section', { class: 'panel' }, el('h3', {}, 'Pending'), el('p', { class: 'dim' }, 'Seen recently, but not enough times to be confirmed.'), codeTable(s.pending, 'No pending codes.')),
+        el('section', { class: 'panel' }, el('h3', {}, 'Stored'), codeTable(s.stored, 'No stored codes.'), partNote(s.stored)), el('section', { class: 'panel' }, el('h3', {}, 'Pending'), el('p', { class: 'dim' }, 'Seen recently, but not enough times to be confirmed.'), codeTable(s.pending, 'No pending codes.'), partNote(s.pending)),
         el('section', { class: 'panel' }, el('h3', {}, 'Permanent'), el('p', { class: 'dim' }, 'Cannot be cleared by any scan tool. They go away when the car passes its own test.'), codeTable(s.perm, 'No permanent codes.', 'This car did not report permanent codes.')),
         el('section', { class: 'panel' }, el('h3', {}, 'Freeze frame'), el('p', { class: 'dim' }, 'What the engine was doing when a code was set.'), s.freeze?.code ? [el('p', {}, el('span', { class: 'code' }, s.freeze.code), ' ' + (DTC[s.freeze.code] ?? '')), el('table', {}, el('tbody', {}, s.freeze.rows.map(([p, v]) => el('tr', {}, el('td', {}, PIDS[p][0]), el('td', { class: 'n' }, fmt(p, v) + ' ' + PIDS[p][1])))))] : el('p', {}, s.freeze ? 'None saved.' : 'Not available from this car right now.')))];
   },
@@ -822,7 +897,7 @@ function home() {
   const why = FRAMED ? 'This copy runs inside Claude, which blocks adapters. Use the simulated car here, or open the app outside Claude to connect to the car.'
     : IOS && !bt ? 'Safari cannot reach adapters. Install the free Bluefy browser from the App Store and open this same web address in it.'
     : !usb && !bt ? 'This browser cannot reach adapters. On a computer, use Microsoft Edge or Google Chrome.' : '';
-  const log = BlueDriverLink.last, details = () => 'Impala Scan ' + VERSION + '\n' + navigator.userAgent + '\n' + log.join('\n');
+  const log = BlueDriverLink.last, details = shareLog;
   return [log.length > 0 && !A.busy && el('section', { class: 'panel' }, el('h3', {}, 'BlueDriver connection details'), el('p', { class: 'dim' }, 'Send these to Claude if it did not connect.'), el('div', { class: 'row' }, btn('Copy details', async e => { const b = e.target; try { await navigator.clipboard.writeText(details()); b.textContent = 'Copied'; } catch (x) { save('bluedriver-details.txt', details()); } }, 'go')), el('pre', {}, log.join('\n'))),
     el('h2', {}, 'Connect to your Impala'), el('p', { class: 'dim' }, 'Plug the adapter in under the dash and turn the key to ON. No adapter yet? Try the simulated car.'),
     why && el('p', { class: 'warn' }, why),
